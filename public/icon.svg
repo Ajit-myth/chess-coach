@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="38%" r="60%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </radialGradient>
+    <linearGradient id="knightGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="60%" stop-color="#e2e8f0"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bgGlow)"/>
+  <g opacity="0.14">
+    <rect x="64" y="64" width="96" height="96" rx="12" fill="#34d399"/>
+    <rect x="256" y="64" width="96" height="96" rx="12" fill="#34d399"/>
+    <rect x="160" y="160" width="96" height="96" rx="12" fill="#34d399"/>
+    <rect x="352" y="160" width="96" height="96" rx="12" fill="#34d399"/>
+    <rect x="64" y="256" width="96" height="96" rx="12" fill="#34d399"/>
+    <rect x="256" y="256" width="96" height="96" rx="12" fill="#34d399"/>
+    <rect x="160" y="352" width="96" height="96" rx="12" fill="#34d399"/>
+    <rect x="352" y="352" width="96" height="96" rx="12" fill="#34d399"/>
+  </g>
+  <g transform="translate(20.5, 20.5) scale(0.92)">
+    <circle cx="256" cy="248" r="196" fill="none" stroke="#10b981" stroke-opacity="0.35" stroke-width="10"/>
+    <polygon points="164,372 172,338 184,300 212,262 226,240 192,244 168,250 152,238 148,218 162,198 194,172 214,146 224,118 246,108 254,128 272,118 298,128 324,152 342,188 350,232 346,282 334,326 346,372" fill="url(#knightGrad)" stroke="#0f172a" stroke-width="8" stroke-linejoin="round"/>
+    <circle cx="218" cy="184" r="12" fill="#0f172a"/>
+    <circle cx="222" cy="181" r="4" fill="#34d399"/>
+    <polygon points="144,382 368,382 376,408 136,408" fill="url(#knightGrad)" stroke="#0f172a" stroke-width="8" stroke-linejoin="round"/>
+    <polygon points="172,418 340,418 334,434 178,434" fill="url(#accentGrad)"/>
+  </g>
+</svg>
