@@ -335,7 +335,7 @@ export const CoachFeedTab: React.FC<CoachFeedTabProps> = ({
                     {style.label}
                   </span>
                   <h4 className="text-xs font-bold text-slate-100 truncate">
-                    {entry.title}
+                    {entry.coaching ? entry.coaching.headline : entry.title}
                   </h4>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -356,14 +356,48 @@ export const CoachFeedTab: React.FC<CoachFeedTabProps> = ({
                 </div>
               </div>
 
-              <p className="text-xs text-slate-200 leading-relaxed">
-                {entry.summary}
-              </p>
+              {entry.coaching ? (
+                <div className="mt-1.5 space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-200 border border-indigo-400/35">
+                      {entry.coaching.motifTag}
+                    </span>
+                  </div>
 
-              {entry.detail && (
-                <p className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
-                  {entry.detail}
-                </p>
+                  <div className="text-xs leading-relaxed text-slate-200">
+                    <span className="font-bold text-rose-300">
+                      What went wrong:{' '}
+                    </span>
+                    {entry.coaching.whatWentWrong}
+                  </div>
+
+                  <div className="text-xs leading-relaxed text-slate-200">
+                    <span className="font-bold text-emerald-300">
+                      Winning idea:{' '}
+                    </span>
+                    {entry.coaching.theWinningIdea}
+                  </div>
+
+                  <div className="rounded-lg bg-amber-950/35 border border-amber-500/30 px-2.5 py-1.5 text-[11px] text-amber-100 leading-relaxed flex items-start gap-1.5">
+                    <Lightbulb className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      <strong className="text-amber-300">Checklist: </strong>
+                      {entry.coaching.ruleOfThumb}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <p className="text-xs text-slate-200 leading-relaxed">
+                    {entry.summary}
+                  </p>
+
+                  {entry.detail && (
+                    <p className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
+                      {entry.detail}
+                    </p>
+                  )}
+                </>
               )}
 
               {entry.betterLine && (

@@ -1,10 +1,13 @@
 import { Chess } from 'chess.js';
 import type { Color, Move, PieceSymbol, Square } from 'chess.js';
 import type {
+  BlunderPuzzleInput,
   CoachFeedEntry,
   CoachingTheme,
+  CoachKeySource,
   EngineAnalysis,
   EngineLine,
+  GrandmasterBlunderExplanation,
   MoveQuality,
   ProgressiveHint,
   StrategyLab,
@@ -48,15 +51,75 @@ export interface CoachMoveInput {
   ply: number;
 }
 
+const GEMINI_API_ENDPOINT =
+  'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+const GEMINI_KEY_STORAGE_KEY = 'chess_coach_gemini_api_key_v1';
+
 let serverGeminiConfigured: boolean | null = null;
 
-function hasLocalDevGeminiKey(): boolean {
-  const key = import.meta.env.VITE_GEMINI_API_KEY;
+function isValidGeminiKey(key: unknown): key is string {
   return typeof key === 'string' && key.trim().length > 10;
 }
 
+export function getStoredGeminiApiKey(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(GEMINI_KEY_STORAGE_KEY);
+    return isValidGeminiKey(raw) ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredGeminiApiKey(apiKey: string): boolean {
+  if (typeof window === 'undefined') return false;
+  const trimmed = apiKey.trim();
+  if (!isValidGeminiKey(trimmed)) return false;
+  try {
+    window.localStorage.setItem(GEMINI_KEY_STORAGE_KEY, trimmed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearStoredGeminiApiKey(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(GEMINI_KEY_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors in restricted private browsers
+  }
+}
+
+export function maskGeminiApiKey(apiKey: string): string {
+  const trimmed = apiKey.trim();
+  if (trimmed.length <= 10) return '••••••••';
+  return `${trimmed.slice(0, 6)}••••${trimmed.slice(-4)}`;
+}
+
+function getLocalDevGeminiKey(): string | null {
+  const key = import.meta.env.VITE_GEMINI_API_KEY;
+  return isValidGeminiKey(key) ? key.trim() : null;
+}
+
+function hasLocalDevGeminiKey(): boolean {
+  return getLocalDevGeminiKey() !== null;
+}
+
+export function getActiveCoachSource(): CoachKeySource {
+  if (getStoredGeminiApiKey() !== null) return 'localStorage';
+  if (serverGeminiConfigured === true) return 'server';
+  if (hasLocalDevGeminiKey()) return 'devEnv';
+  return 'offline';
+}
+
 export function hasGeminiApiKey(): boolean {
-  return serverGeminiConfigured === true || hasLocalDevGeminiKey();
+  return (
+    getStoredGeminiApiKey() !== null ||
+    serverGeminiConfigured === true ||
+    hasLocalDevGeminiKey()
+  );
 }
 
 export async function detectGeminiCoachStatus(): Promise<boolean> {
@@ -79,20 +142,20 @@ export async function detectGeminiCoachStatus(): Promise<boolean> {
 
     if (!res.ok) {
       serverGeminiConfigured = false;
-      return hasLocalDevGeminiKey();
+      return hasGeminiApiKey();
     }
 
     const contentType = res.headers.get('content-type') ?? '';
     if (!contentType.includes('application/json')) {
       serverGeminiConfigured = false;
-      return hasLocalDevGeminiKey();
+      return hasGeminiApiKey();
     }
 
     const data = (await res.json()) as { configured?: boolean };
     serverGeminiConfigured = Boolean(data.configured);
-    return serverGeminiConfigured || hasLocalDevGeminiKey();
+    return hasGeminiApiKey();
   } catch {
-    return hasLocalDevGeminiKey();
+    return hasGeminiApiKey();
   }
 }
 
@@ -682,15 +745,392 @@ export function analyzeMoveOffline(input: CoachMoveInput): CoachFeedEntry {
 }
 
 /**
+ * Builds the focused Grandmaster coaching prompt for both imported blunders
+ * ("My Blunder Lab") and live sparring inaccuracies/mistakes/blunders.
+ */
+export function buildBlunderPrompt(puzzle: BlunderPuzzleInput): string {
+  const colorLabel = puzzle.userColor === 'w' ? 'White' : 'Black';
+  const pvText = puzzle.pvLine.slice(0, 4).join(' ');
+  const swingPawns = (Math.max(0, puzzle.evalSwing) / 100).toFixed(1);
+
+  const contextParts = [
+    puzzle.context?.opponentName
+      ? `Opponent: ${puzzle.context.opponentName}`
+      : '',
+    puzzle.context?.timeControl
+      ? `Time control: ${puzzle.context.timeControl}`
+      : '',
+    puzzle.context?.detectedMotif
+      ? `Auto-detected motif hint: ${puzzle.context.detectedMotif}`
+      : '',
+  ].filter(Boolean);
+
+  return [
+    'You are an encouraging, sharp human Grandmaster chess coach reviewing a mistake with an improving club player (~1000-1400 Elo).',
+    'Explain chess ideas like a strong human talking across the board — avoid robotic engine dumps (do NOT write raw numbers like "0.00 to -3.45" unless framing momentum briefly).',
+    '',
+    `Position FEN (right BEFORE the blunder): ${puzzle.fen}`,
+    `Player side: ${colorLabel}`,
+    `Played move (mistake/blunder): ${puzzle.playedMove}${puzzle.evalAfter ? ` (eval after: ${puzzle.evalAfter})` : ''}`,
+    `Stockfish #1 best move: ${puzzle.bestMove}`,
+    pvText ? `Top continuation (3-4 plies): ${pvText}` : '',
+    `Approximate momentum swing lost: ${Math.round(puzzle.evalSwing)} cp (~${swingPawns} pawns)`,
+    contextParts.length > 0 ? `Game context: ${contextParts.join(' · ')}` : '',
+    '',
+    'Respond ONLY with valid JSON matching this exact schema (no markdown fences, no extra keys):',
+    '{',
+    '  "headline": "Short punchy 4-7 word takeaway (e.g., \'Leaving the back rank unguarded\')",',
+    '  "whatWentWrong": "2 concise sentences explaining why the played move is a human mistake in plain English (what piece is overloaded, what square weakened, or what tactic it walked into).",',
+    '  "theWinningIdea": "2 concise sentences explaining the strategic or tactical idea behind the best move — why a strong human would spot it.",',
+    '  "ruleOfThumb": "One memorable mental checklist question to ask before moving in similar positions next time.",',
+    '  "motifTag": "Short tag such as Fork, Pin, Back Rank, Overloaded Piece, King Safety, Piece Activity, Pawn Structure, or Endgame Opposition"',
+    '}',
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+}
+
+function stripJsonCodeFence(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('```')) {
+    return trimmed
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '')
+      .trim();
+  }
+  return trimmed;
+}
+
+export function parseBlunderExplanation(
+  rawText: string,
+): GrandmasterBlunderExplanation | null {
+  try {
+    const parsed = JSON.parse(
+      stripJsonCodeFence(rawText),
+    ) as Partial<GrandmasterBlunderExplanation>;
+
+    const headline = typeof parsed.headline === 'string' ? parsed.headline.trim() : '';
+    const whatWentWrong =
+      typeof parsed.whatWentWrong === 'string' ? parsed.whatWentWrong.trim() : '';
+    const theWinningIdea =
+      typeof parsed.theWinningIdea === 'string' ? parsed.theWinningIdea.trim() : '';
+    const ruleOfThumb =
+      typeof parsed.ruleOfThumb === 'string' ? parsed.ruleOfThumb.trim() : '';
+    const motifTag =
+      typeof parsed.motifTag === 'string' ? parsed.motifTag.trim() : '';
+
+    if (!headline || !whatWentWrong || !theWinningIdea || !ruleOfThumb) {
+      return null;
+    }
+
+    return {
+      headline,
+      whatWentWrong,
+      theWinningIdea,
+      ruleOfThumb,
+      motifTag: motifTag || 'Tactical Alertness',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function buildHeuristicBlunderExplanation(
+  puzzle: BlunderPuzzleInput,
+): GrandmasterBlunderExplanation {
+  let chessBefore: Chess | null = null;
+  let goalTheme: CoachingTheme = 'Tactical Alertness';
+  let bestIdea = `Play ${puzzle.bestMove} to keep your pieces coordinated and reduce your opponent's counterplay.`;
+
+  try {
+    chessBefore = new Chess(puzzle.fen);
+    const legal = chessBefore.moves({ verbose: true });
+    const match = legal.find((m) => m.san === puzzle.bestMove);
+    if (match) {
+      const uci = `${match.from}${match.to}${match.promotion ?? ''}`;
+      const described = describeCandidateGoal(chessBefore, uci, true);
+      goalTheme = described.theme;
+      bestIdea = described.nudge;
+    }
+  } catch {
+    // Keep clean fallback text if FEN is invalid
+  }
+
+  let hangingNote = '';
+  if (chessBefore) {
+    try {
+      const simAfter = new Chess(puzzle.fen);
+      const played = simAfter.move(puzzle.playedMove);
+      if (played) {
+        const hanging = findHangingPieces(simAfter, puzzle.userColor);
+        if (hanging.length > 0) {
+          const first = hanging[0];
+          hangingNote = ` It leaves your ${PIECE_NAMES[first.type]} on ${first.square} undefended or tactically exposed.`;
+        }
+      }
+    } catch {
+      // Ignore if SAN doesn't match FEN
+    }
+  }
+
+  const pvText = puzzle.pvLine.slice(0, 4).join(' ');
+  const swingPawns = (Math.max(0, puzzle.evalSwing) / 100).toFixed(1);
+  const motif = puzzle.context?.detectedMotif || goalTheme;
+
+  return {
+    headline: `${puzzle.playedMove} slips — consider ${puzzle.bestMove}`,
+    whatWentWrong: `Playing ${puzzle.playedMove} hands over roughly ${swingPawns} pawns of momentum and invites strong counterplay.${hangingNote}`,
+    theWinningIdea: `${bestIdea}${pvText ? ` Follow-up line: ${pvText}.` : ''}`,
+    ruleOfThumb:
+      motif === 'King Safety'
+        ? 'Before moving, ask: does this weaken my king or leave the back rank vulnerable?'
+        : motif === 'Endgame Opposition'
+          ? 'Before pushing a pawn, ask: can my king lead the way onto a key square first?'
+          : 'Before confirming your move, ask: which of my pieces is undefended, and what is my opponent’s sharpest check or capture?',
+    motifTag: motif,
+  };
+}
+
+interface GeminiDirectResult {
+  text: string | null;
+  rateLimited: boolean;
+}
+
+async function callGeminiDirect(
+  apiKey: string,
+  prompt: string,
+  timeoutMs = 7000,
+): Promise<GeminiDirectResult> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(
+      `${GEMINI_API_ENDPOINT}?key=${encodeURIComponent(apiKey.trim())}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0.4,
+            maxOutputTokens: 320,
+            responseMimeType: 'application/json',
+          },
+        }),
+      },
+    );
+
+    if (res.status === 429) {
+      return { text: null, rateLimited: true };
+    }
+    if (!res.ok) {
+      return { text: null, rateLimited: false };
+    }
+
+    const data = (await res.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string }> };
+      }>;
+    };
+    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? null;
+    return { text: rawText, rateLimited: false };
+  } catch {
+    return { text: null, rateLimited: false };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export interface BlunderExplanationResult {
+  explanation: GrandmasterBlunderExplanation;
+  source: 'gemini' | 'offline';
+  keySource: CoachKeySource;
+  rateLimited?: boolean;
+}
+
+/**
+ * Explains an imported blunder ("My Blunder Lab") or live mistake using the
+ * structured Grandmaster JSON schema.
+ * Resolution order:
+ * 1. User BYOK key from Coach Settings (`localStorage`)
+ * 2. Server-side Vercel Function proxy (`/api/coach`) when configured
+ * 3. Local dev `import.meta.env.VITE_GEMINI_API_KEY`
+ * 4. Built-in offline heuristic fallback (no key, offline, or HTTP 429)
+ */
+export async function explainBlunderWithCoach(
+  puzzle: BlunderPuzzleInput,
+): Promise<BlunderExplanationResult> {
+  const fallback = buildHeuristicBlunderExplanation(puzzle);
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { explanation: fallback, source: 'offline', keySource: 'offline' };
+  }
+
+  const prompt = buildBlunderPrompt(puzzle);
+  let rateLimited = false;
+
+  // 1. BYOK key pasted into Coach Settings (stays in browser localStorage)
+  const storedKey = getStoredGeminiApiKey();
+  if (storedKey) {
+    const res = await callGeminiDirect(storedKey, prompt);
+    if (res.rateLimited) rateLimited = true;
+    const parsed = res.text ? parseBlunderExplanation(res.text) : null;
+    if (parsed) {
+      return {
+        explanation: parsed,
+        source: 'gemini',
+        keySource: 'localStorage',
+      };
+    }
+    return {
+      explanation: fallback,
+      source: 'offline',
+      keySource: 'offline',
+      rateLimited,
+    };
+  }
+
+  // 2. Server-only Vercel proxy (/api/coach) backed by private GEMINI_API_KEY Secret
+  if (serverGeminiConfigured !== false) {
+    try {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 7000);
+      const res = await fetch('/api/coach', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          mode: 'blunder',
+          fenBefore: puzzle.fen,
+          userColor: puzzle.userColor,
+          playedMove: puzzle.playedMove,
+          evalAfter: puzzle.evalAfter,
+          bestMove: puzzle.bestMove,
+          pvLine: puzzle.pvLine.slice(0, 4),
+          evalSwing: Math.round(puzzle.evalSwing),
+          context: puzzle.context,
+        }),
+      });
+      window.clearTimeout(timeout);
+
+      if (res.status === 429) {
+        rateLimited = true;
+      } else {
+        const contentType = res.headers.get('content-type') ?? '';
+        if (!contentType.includes('application/json')) {
+          serverGeminiConfigured = false;
+        } else {
+          const data = (await res.json()) as {
+            ok?: boolean;
+            configured?: boolean;
+            coaching?: Partial<GrandmasterBlunderExplanation>;
+          };
+          if (data.configured === false) {
+            serverGeminiConfigured = false;
+          } else if (res.ok && data.ok && data.coaching) {
+            const parsed = parseBlunderExplanation(JSON.stringify(data.coaching));
+            if (parsed) {
+              serverGeminiConfigured = true;
+              return {
+                explanation: parsed,
+                source: 'gemini',
+                keySource: 'server',
+              };
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall through cleanly to local dev env key or offline fallback
+    }
+  }
+
+  // 3. Local-only development fallback (`VITE_GEMINI_API_KEY` in `.env.local`)
+  const localDevKey = getLocalDevGeminiKey();
+  if (localDevKey) {
+    const res = await callGeminiDirect(localDevKey, prompt);
+    if (res.rateLimited) rateLimited = true;
+    const parsed = res.text ? parseBlunderExplanation(res.text) : null;
+    if (parsed) {
+      return {
+        explanation: parsed,
+        source: 'gemini',
+        keySource: 'devEnv',
+      };
+    }
+  }
+
+  return {
+    explanation: fallback,
+    source: 'offline',
+    keySource: 'offline',
+    rateLimited,
+  };
+}
+
+/**
  * Main post-move coaching entry point.
- * Calls the server-only `/api/coach` Vercel Function (backed by Secret GEMINI_API_KEY)
- * when online, with optional local-dev VITE_GEMINI_API_KEY support and automatic
- * zero-latency fallback to the built-in 100% offline rule-based positional coach.
+ * - For live inaccuracies, mistakes, and blunders, produces the sharp 5-field
+ *   Grandmaster explanation via `explainBlunderWithCoach`.
+ * - For strong/best moves, uses BYOK localStorage key -> `/api/coach` proxy ->
+ *   local dev `VITE_GEMINI_API_KEY` -> built-in 100% offline rule-based analyzer.
  */
 export async function generatePostMoveCoaching(
   input: CoachMoveInput,
 ): Promise<CoachFeedEntry> {
   const offlineEntry = analyzeMoveOffline(input);
+
+  // Live sparring mistake/blunder path -> structured Grandmaster explanation
+  const isErrorMove =
+    offlineEntry.quality === 'blunder' ||
+    offlineEntry.quality === 'mistake' ||
+    offlineEntry.quality === 'inaccuracy';
+  const bestBeforeLine = input.analysisBefore?.lines[0];
+
+  if (
+    isErrorMove &&
+    bestBeforeLine &&
+    bestBeforeLine.bestMoveSan &&
+    bestBeforeLine.bestMoveSan !== input.move.san
+  ) {
+    const sign = input.move.color === 'w' ? 1 : -1;
+    const beforeMover = (input.analysisBefore?.scoreCp ?? 0) * sign;
+    const afterMover = (input.analysisAfter?.scoreCp ?? beforeMover) * sign;
+    const evalSwing = Math.max(0, beforeMover - afterMover);
+    const evalAfter = input.analysisAfter
+      ? formatEval(input.analysisAfter.scoreCp, input.analysisAfter.mate)
+      : undefined;
+
+    const blunderResult = await explainBlunderWithCoach({
+      fen: input.fenBefore,
+      userColor: input.move.color,
+      playedMove: input.move.san,
+      evalAfter,
+      bestMove: bestBeforeLine.bestMoveSan,
+      pvLine: bestBeforeLine.pvSan.slice(0, 4),
+      evalSwing,
+      context: {
+        opponentName: input.activeLab
+          ? input.activeLab.title
+          : 'Stockfish Sparring',
+        detectedMotif: offlineEntry.themes[0],
+      },
+    });
+
+    return {
+      ...offlineEntry,
+      title: blunderResult.explanation.headline,
+      summary: blunderResult.explanation.whatWentWrong,
+      detail: blunderResult.explanation.theWinningIdea,
+      coaching: blunderResult.explanation,
+      source: blunderResult.source,
+    };
+  }
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return offlineEntry;
@@ -712,7 +1152,50 @@ export async function generatePostMoveCoaching(
     )
     .join(' | ');
 
-  // 1. Prefer server-only Vercel Function (/api/coach) so GEMINI_API_KEY stays a private server Secret
+  const movePrompt = [
+    'You are an encouraging, sharp chess coach mentoring an intermediate-beginner player (~1000-1400 Elo).',
+    `Current FEN (after move ${input.move.san}): ${input.fenAfter}`,
+    `PGN history: ${input.pgn || '(opening move)'}`,
+    `Player just played: ${input.move.san} (quality: ${offlineEntry.quality})`,
+    `Top 2 Stockfish lines BEFORE move: ${topLinesBefore || 'N/A'}`,
+    `Top 2 Stockfish lines AFTER move: ${topLinesAfter || 'N/A'}`,
+    input.activeLab
+      ? `Active Strategy Lab: ${input.activeLab.title} (${input.activeLab.subtitle})`
+      : '',
+    'Respond ONLY with compact JSON: {"title":"<=40 chars","summary":"1-2 crisp sentences explaining WHY the move works or fails (center, king safety, piece activity, weak squares, tactics)","detail":"1 short actionable coaching tip or follow-up idea"}',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const applySimpleJson = (rawText: string | null): CoachFeedEntry | null => {
+    if (!rawText) return null;
+    try {
+      const parsed = JSON.parse(stripJsonCodeFence(rawText)) as {
+        title?: string;
+        summary?: string;
+        detail?: string;
+      };
+      if (!parsed.summary || typeof parsed.summary !== 'string') return null;
+      return {
+        ...offlineEntry,
+        title: parsed.title?.trim() || offlineEntry.title,
+        summary: parsed.summary.trim(),
+        detail: parsed.detail?.trim() || offlineEntry.detail,
+        source: 'gemini',
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  // 1. Prefer user BYOK key stored locally in browser `localStorage`
+  const storedKey = getStoredGeminiApiKey();
+  if (storedKey) {
+    const res = await callGeminiDirect(storedKey, movePrompt, 6500);
+    return applySimpleJson(res.text) ?? offlineEntry;
+  }
+
+  // 2. Server-only Vercel Function (/api/coach) backed by private GEMINI_API_KEY Secret
   if (serverGeminiConfigured !== false) {
     try {
       const controller = new AbortController();
@@ -726,6 +1209,7 @@ export async function generatePostMoveCoaching(
         },
         signal: controller.signal,
         body: JSON.stringify({
+          mode: 'move',
           fenAfter: input.fenAfter,
           pgn: input.pgn,
           moveSan: input.move.san,
@@ -769,75 +1253,12 @@ export async function generatePostMoveCoaching(
     }
   }
 
-  // 2. Optional local-only dev fallback (plain `npm run dev` with VITE_GEMINI_API_KEY in .env.local)
-  const localDevKey = import.meta.env.VITE_GEMINI_API_KEY;
-  if (typeof localDevKey !== 'string' || localDevKey.trim().length < 10) {
+  // 3. Optional local-only dev fallback (plain `npm run dev` with VITE_GEMINI_API_KEY in .env.local)
+  const localDevKey = getLocalDevGeminiKey();
+  if (!localDevKey) {
     return offlineEntry;
   }
 
-  try {
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 6500);
-
-    const prompt = [
-      'You are an encouraging, sharp chess coach mentoring an intermediate-beginner player (~1000-1400 Elo).',
-      `Current FEN (after move ${input.move.san}): ${input.fenAfter}`,
-      `PGN history: ${input.pgn || '(opening move)'}`,
-      `Player just played: ${input.move.san} (quality: ${offlineEntry.quality})`,
-      `Top 2 Stockfish lines BEFORE move: ${topLinesBefore || 'N/A'}`,
-      `Top 2 Stockfish lines AFTER move: ${topLinesAfter || 'N/A'}`,
-      input.activeLab
-        ? `Active Strategy Lab: ${input.activeLab.title} (${input.activeLab.subtitle})`
-        : '',
-      'Respond ONLY with compact JSON: {"title":"<=40 chars","summary":"1-2 crisp sentences explaining WHY the move works or fails (center, king safety, piece activity, weak squares, tactics)","detail":"1 short actionable coaching tip or follow-up idea"}',
-    ]
-      .filter(Boolean)
-      .join('\n');
-
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(localDevKey.trim())}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.4,
-            maxOutputTokens: 220,
-            responseMimeType: 'application/json',
-          },
-        }),
-      },
-    );
-
-    window.clearTimeout(timeout);
-    if (!res.ok) return offlineEntry;
-
-    const data = (await res.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-    };
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!rawText) return offlineEntry;
-
-    const parsed = JSON.parse(rawText) as {
-      title?: string;
-      summary?: string;
-      detail?: string;
-    };
-
-    if (!parsed.summary) return offlineEntry;
-
-    return {
-      ...offlineEntry,
-      title: parsed.title?.trim() || offlineEntry.title,
-      summary: parsed.summary.trim(),
-      detail: parsed.detail?.trim() || offlineEntry.detail,
-      source: 'gemini',
-    };
-  } catch {
-    return offlineEntry;
-  }
+  const res = await callGeminiDirect(localDevKey, movePrompt, 6500);
+  return applySimpleJson(res.text) ?? offlineEntry;
 }

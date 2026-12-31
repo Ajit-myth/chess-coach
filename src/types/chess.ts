@@ -60,6 +60,33 @@ export type CoachingTheme =
   | 'Gambit Initiative'
   | 'Master Intuition';
 
+export type CoachKeySource = 'localStorage' | 'server' | 'devEnv' | 'offline';
+
+export interface GrandmasterBlunderExplanation {
+  headline: string; // Short punchy 4-7 word takeaway
+  whatWentWrong: string; // 2 concise sentences explaining the human mistake
+  theWinningIdea: string; // 2 concise sentences explaining the best move idea
+  ruleOfThumb: string; // One memorable mental checklist question
+  motifTag: string; // e.g., Fork, Pin, Back Rank, Overloaded Piece
+}
+
+export interface BlunderPuzzleContext {
+  opponentName?: string;
+  timeControl?: string;
+  detectedMotif?: string;
+}
+
+export interface BlunderPuzzleInput {
+  fen: string; // Position right BEFORE the user's blunder
+  userColor: Color; // 'w' or 'b'
+  playedMove: string; // SAN (e.g., "Qh4??" or "Nf3")
+  evalAfter?: string; // Formatted eval after the blunder (e.g., "-3.4" or "-M2")
+  bestMove: string; // Stockfish #1 move in SAN
+  pvLine: string[]; // Top 3-4 continuation plies in SAN
+  evalSwing: number; // Centipawn loss (positive number, e.g., 345)
+  context?: BlunderPuzzleContext;
+}
+
 export interface CoachFeedEntry {
   id: string;
   moveNumber: number;
@@ -74,6 +101,7 @@ export interface CoachFeedEntry {
   evalDisplay?: string;
   cpDelta?: number;
   themes: CoachingTheme[];
+  coaching?: GrandmasterBlunderExplanation;
   source: 'offline' | 'gemini';
   timestamp: number;
 }
