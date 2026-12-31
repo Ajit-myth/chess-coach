@@ -168,7 +168,48 @@ export interface CoachStats {
   labsTried: string[];
   kibitzSolvedIds: string[];
   kibitzAttempts: number;
+  kibitzXp: number;
+  kibitzLastPositionIndex: number;
+  kibitzRecords: Record<string, KibitzGuessRecord>;
   themes: Record<CoachingTheme, ThemeProgress>;
+}
+
+export interface KibitzCandidate {
+  move: string; // SAN
+  label: string;
+  likelihood: number; // Approximate human percentage (0-100, sums to 100)
+}
+
+export interface KibitzPosition {
+  id: string;
+  title: string;
+  event: string;
+  players: string;
+  year: number;
+  difficulty: 'Intermediate' | 'Advanced';
+  fen: string;
+  sideToMove: Color;
+  actualMove: string; // SAN played by the Grandmaster
+  humanCandidates: KibitzCandidate[]; // Top 3 plausible human moves
+  engineBestMove: string; // Stockfish #1 SAN move
+  strategicTheme: string;
+  explanation: string; // 2 concise sentences comparing human GM vs. engine
+  replayLine?: string[]; // Short verified continuation in SAN from actual game
+}
+
+export interface KibitzGuessRecord {
+  positionId: string;
+  guessedSan: string;
+  guessedUci: string;
+  evalBeforeCp: number | null;
+  evalAfterCp: number | null;
+  evalDeltaCp: number | null; // From mover's perspective (negative = drop vs before)
+  matchedHuman: boolean;
+  matchedTopTwo: boolean;
+  matchedEngine: boolean;
+  xpEarned: number;
+  aiDeepDive?: string;
+  timestamp: number;
 }
 
 export interface BoardArrow {
@@ -177,7 +218,7 @@ export interface BoardArrow {
   color: 'amber' | 'emerald' | 'sky';
 }
 
-export type CoachTab = 'feed' | 'labs' | 'stats';
+export type CoachTab = 'feed' | 'labs' | 'kibitz' | 'stats';
 
 export type LiveRoomRole = 'host' | 'guest';
 

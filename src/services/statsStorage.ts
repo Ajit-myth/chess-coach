@@ -1,4 +1,9 @@
-import type { CoachStats, CoachingTheme, MoveQuality } from '../types/chess';
+import type {
+  CoachStats,
+  CoachingTheme,
+  KibitzGuessRecord,
+  MoveQuality,
+} from '../types/chess';
 
 const STORAGE_KEY = 'chess_coach_stats_v1';
 
@@ -51,6 +56,9 @@ export function createDefaultStats(): CoachStats {
     labsTried: [],
     kibitzSolvedIds: [],
     kibitzAttempts: 0,
+    kibitzXp: 0,
+    kibitzLastPositionIndex: 0,
+    kibitzRecords: {},
     themes: createEmptyThemes(),
   };
 }
@@ -88,6 +96,15 @@ export function loadStats(): CoachStats {
       kibitzSolvedIds: Array.isArray(parsed.kibitzSolvedIds)
         ? parsed.kibitzSolvedIds
         : [],
+      kibitzXp: Number(parsed.kibitzXp) || 0,
+      kibitzLastPositionIndex: Math.max(
+        0,
+        Number(parsed.kibitzLastPositionIndex) || 0,
+      ),
+      kibitzRecords:
+        parsed.kibitzRecords && typeof parsed.kibitzRecords === 'object'
+          ? parsed.kibitzRecords
+          : {},
       themes,
     };
   } catch {
@@ -204,6 +221,90 @@ export function recordKibitzResult(
   };
   saveStats(updated);
   return updated;
+}
+
+export function recordKibitzIntuitionGuess(
+  prev: CoachStats,
+  record: KibitzGuessRecord,
+  theme: CoachingTheme,
+): CoachStats {
+  const active = touchDailyActivity(prev);
+  const existing = active.kibitzRecords[record.positionId];
+  const solvedSet = new Set(active.kibitzSolvedIds);
+  const matchedHumanOrTopTwo = record.matchedHuman || record.matchedTopTwo;
+  if (matchedHumanOrTopTwo || record.matchedEngine) {
+    solvedSet.add(record.positionId);
+  }
+
+  // Only award incremental XP when improving on previous best for this position
+  const prevBestXp = existing?.xpEarned ?? 0;
+  const xpDelta = Math.max(0, record.xpEarned - prevBestXp);
+  const isFirstAttempt = !existing;
+
+  const nextThemes = { ...active.themes };
+  if (isFirstAttempt) {
+    for (const t of [theme, 'Master Intuition' as CoachingTheme]) {
+      const item = nextThemes[t] ?? { count: 0, goodMoves: 0 };
+      nextThemes[t] = {
+        count: item.count + 1,
+        goodMoves: item.goodMoves + (matchedHumanOrTopTwo ? 1 : 0),
+      };
+    }
+  }
+
+  const updated: CoachStats = {
+    ...active,
+    todayMoves: active.todayMoves + 1,
+    kibitzAttempts: active.kibitzAttempts + (isFirstAttempt ? 1 : 0),
+    kibitzSolvedIds: Array.from(solvedSet),
+    kibitzXp: active.kibitzXp + xpDelta,
+    kibitzRecords: {
+      ...active.kibitzRecords,
+      [record.positionId]:
+        existing && existing.xpEarned > record.xpEarned
+          ? existing
+          : record,
+    },
+    themes: nextThemes,
+  };
+  saveStats(updated);
+  return updated;
+}
+
+export function saveKibitzAiDeepDive(
+  prev: CoachStats,
+  positionId: string,
+  aiDeepDive: string,
+): CoachStats {
+  const existing = prev.kibitzRecords[positionId];
+  if (!existing) return prev;
+  const updated: CoachStats = {
+    ...prev,
+    kibitzRecords: {
+      ...prev.kibitzRecords,
+      [positionId]: { ...existing, aiDeepDive },
+    },
+  };
+  saveStats(updated);
+  return updated;
+}
+
+export function saveKibitzCursor(prev: CoachStats, index: number): CoachStats {
+  const safeIndex = Math.max(0, Math.floor(index));
+  if (prev.kibitzLastPositionIndex === safeIndex) return prev;
+  const updated: CoachStats = {
+    ...prev,
+    kibitzLastPositionIndex: safeIndex,
+  };
+  saveStats(updated);
+  return updated;
+}
+
+export function getKibitzMatchRate(stats: CoachStats): number {
+  const records = Object.values(stats.kibitzRecords);
+  if (records.length === 0) return 0;
+  const matches = records.filter((r) => r.matchedHuman || r.matchedTopTwo).length;
+  return Math.round((matches / records.length) * 100);
 }
 
 export function getAverageAccuracy(stats: CoachStats): number {

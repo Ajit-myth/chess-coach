@@ -9,7 +9,12 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { CoachStats } from '../types/chess';
-import { ALL_THEMES, getAverageAccuracy } from '../services/statsStorage';
+import {
+  ALL_THEMES,
+  getAverageAccuracy,
+  getKibitzMatchRate,
+} from '../services/statsStorage';
+import { KIBITZ_POSITIONS } from '../data/kibitzPositions';
 import { hasGeminiApiKey } from '../services/aiCoach';
 
 interface StatsStreakTabProps {
@@ -93,9 +98,15 @@ export const StatsStreakTab: React.FC<StatsStreakTabProps> = ({
         <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-2.5 text-center">
           <div className="text-base font-bold font-mono text-indigo-300 flex items-center justify-center gap-1">
             <Trophy className="w-3.5 h-3.5 text-amber-400" />
-            {stats.kibitzSolvedIds.length}/4
+            {Object.keys(stats.kibitzRecords).length}/{KIBITZ_POSITIONS.length}
           </div>
-          <div className="text-[10px] text-slate-400 mt-0.5">Kibitz Solved</div>
+          <div className="text-[10px] text-slate-400 mt-0.5">
+            Kibitz ({stats.kibitzXp} XP
+            {Object.keys(stats.kibitzRecords).length > 0
+              ? ` · ${getKibitzMatchRate(stats)}%`
+              : ''}
+            )
+          </div>
         </div>
       </div>
 

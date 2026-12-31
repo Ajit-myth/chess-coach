@@ -8,6 +8,7 @@ import type {
   EngineAnalysis,
   EngineLine,
   GrandmasterBlunderExplanation,
+  KibitzPosition,
   MoveQuality,
   ProgressiveHint,
   StrategyLab,
@@ -1261,4 +1262,146 @@ export async function generatePostMoveCoaching(
 
   const res = await callGeminiDirect(localDevKey, movePrompt, 6500);
   return applySimpleJson(res.text) ?? offlineEntry;
+}
+
+export interface KibitzDeepDiveResult {
+  text: string;
+  source: 'gemini' | 'offline';
+  keySource: CoachKeySource;
+  rateLimited?: boolean;
+}
+
+/**
+ * Answers "Ask Coach: Why Human vs. Engine?" in 3 crisp sentences comparing
+ * the real Grandmaster's move against Stockfish's top choice under clock pressure.
+ */
+export async function explainKibitzHumanVsEngine(
+  position: KibitzPosition,
+  guessedSan: string,
+): Promise<KibitzDeepDiveResult> {
+  const disagrees = position.actualMove !== position.engineBestMove;
+  const fallbackText = disagrees
+    ? `Under classical or tiebreak clock pressure, ${position.actualMove} offers a simpler human plan with clear visual forcing threats and fewer calculation branches to track. By contrast, Stockfish prefers ${position.engineBestMove} because it can verify subtle prophylactic nuances 10+ moves deep without human fatigue. Your guess (${guessedSan}) gives you a useful lens on whether you naturally lean toward practical pressure or cold precision.`
+    : `Here both human Grandmaster intuition and Stockfish agree on ${position.actualMove} because it combines concrete forcing value with maximum piece activity. Under clock pressure, players look for moves that restrict opponent replies and simplify calculation — exactly what ${position.actualMove} accomplishes. Compare your guess (${guessedSan}) against the candidate bars to see which positional instinct differed.`;
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { text: fallbackText, source: 'offline', keySource: 'offline' };
+  }
+
+  const prompt = [
+    'You are a sharp, encouraging human Grandmaster chess coach.',
+    `Game: ${position.event} — ${position.players} (${position.year})`,
+    `FEN: ${position.fen} (${position.sideToMove === 'w' ? 'White' : 'Black'} to move)`,
+    `Real GM move: ${position.actualMove} | Stockfish #1 move: ${position.engineBestMove} | User guess: ${guessedSan}`,
+    `Strategic theme: ${position.strategicTheme}`,
+    `Context: ${position.explanation}`,
+    'In exactly 3 concise sentences, explain why a strong human under clock pressure finds the real GM move more natural than Stockfish’s line (or why both converge here if the moves match), and tie briefly to the user’s guess.',
+    'Respond ONLY with valid JSON: {"explanation":"3 concise sentences"}',
+  ].join('\n');
+
+  const parseText = (raw: string | null): string | null => {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(stripJsonCodeFence(raw)) as {
+        explanation?: unknown;
+      };
+      return typeof parsed.explanation === 'string' && parsed.explanation.trim()
+        ? parsed.explanation.trim()
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  let rateLimited = false;
+
+  // 1. BYOK key from Coach Settings (`localStorage`)
+  const storedKey = getStoredGeminiApiKey();
+  if (storedKey) {
+    const res = await callGeminiDirect(storedKey, prompt, 7000);
+    if (res.rateLimited) rateLimited = true;
+    const text = parseText(res.text);
+    if (text) {
+      return { text, source: 'gemini', keySource: 'localStorage' };
+    }
+    return {
+      text: fallbackText,
+      source: 'offline',
+      keySource: 'offline',
+      rateLimited,
+    };
+  }
+
+  // 2. Server-only Vercel Function proxy (/api/coach)
+  if (serverGeminiConfigured !== false) {
+    try {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 7000);
+      const res = await fetch('/api/coach', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          mode: 'kibitz',
+          fenBefore: position.fen,
+          userColor: position.sideToMove,
+          playedMove: guessedSan,
+          actualMove: position.actualMove,
+          bestMove: position.engineBestMove,
+          event: position.event,
+          players: position.players,
+          strategicTheme: position.strategicTheme,
+        }),
+      });
+      window.clearTimeout(timeout);
+
+      if (res.status === 429) {
+        rateLimited = true;
+      } else {
+        const contentType = res.headers.get('content-type') ?? '';
+        if (!contentType.includes('application/json')) {
+          serverGeminiConfigured = false;
+        } else {
+          const data = (await res.json()) as {
+            ok?: boolean;
+            configured?: boolean;
+            explanation?: string;
+          };
+          if (data.configured === false) {
+            serverGeminiConfigured = false;
+          } else if (res.ok && data.ok && data.explanation) {
+            serverGeminiConfigured = true;
+            return {
+              text: data.explanation.trim(),
+              source: 'gemini',
+              keySource: 'server',
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall through cleanly
+    }
+  }
+
+  // 3. Local-dev `VITE_GEMINI_API_KEY`
+  const localDevKey = getLocalDevGeminiKey();
+  if (localDevKey) {
+    const res = await callGeminiDirect(localDevKey, prompt, 7000);
+    if (res.rateLimited) rateLimited = true;
+    const text = parseText(res.text);
+    if (text) {
+      return { text, source: 'gemini', keySource: 'devEnv' };
+    }
+  }
+
+  return {
+    text: fallbackText,
+    source: 'offline',
+    keySource: 'offline',
+    rateLimited,
+  };
 }

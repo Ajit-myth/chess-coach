@@ -13,6 +13,7 @@ import {
   Volume2,
   VolumeX,
   Settings,
+  Brain,
 } from 'lucide-react';
 import { ChessBoard } from './components/ChessBoard';
 import {
@@ -28,6 +29,8 @@ import { StrategyLabsTab } from './components/StrategyLabsTab';
 import { StatsStreakTab } from './components/StatsStreakTab';
 import { LiveMatchCard, LiveMatchModal } from './components/LiveMatchPanel';
 import { CoachSettingsModal } from './components/CoachSettingsModal';
+import { KibitzModeTab } from './components/KibitzModeTab';
+import { KIBITZ_POSITIONS } from './data/kibitzPositions';
 import {
   SPARRING_PERSONALITIES,
   getPersonalityById,
@@ -49,15 +52,20 @@ import {
   buildProgressiveHint,
   computeMoveAccuracy,
   detectGeminiCoachStatus,
+  explainKibitzHumanVsEngine,
   formatEval,
   generatePostMoveCoaching,
 } from './services/aiCoach';
 import {
+  getKibitzMatchRate,
   loadStats,
   recordAnalyzedMove,
+  recordKibitzIntuitionGuess,
   recordKibitzResult,
   recordLabLaunch,
   resetAllStats,
+  saveKibitzAiDeepDive,
+  saveKibitzCursor,
 } from './services/statsStorage';
 import type {
   BoardArrow,
@@ -66,6 +74,8 @@ import type {
   CoachTab,
   EngineAnalysis,
   KibitzChallenge,
+  KibitzGuessRecord,
+  KibitzPosition,
   LiveConnectionStatus,
   LiveRoomRole,
   LiveRoomSnapshot,
@@ -136,7 +146,7 @@ export function App() {
   const [personalityId, setPersonalityId] =
     useState<SparringPersonalityId>('club');
   const [activeLab, setActiveLab] = useState<StrategyLab | null>(null);
-  const [kibitzIndex, setKibitzIndex] = useState<number>(0);
+  const [kibitzIndex] = useState<number>(0);
   const [kibitzOutcome, setKibitzOutcome] = useState<KibitzOutcome | null>(
     null,
   );
@@ -166,6 +176,22 @@ export function App() {
   // Live P2P Friend Match & Coach Settings state
   const [liveModalOpen, setLiveModalOpen] = useState(false);
   const [coachSettingsOpen, setCoachSettingsOpen] = useState(false);
+
+  // Kibitz Intuition Mode tab state (separate from sparring labs)
+  const [kibitzDeckIndex, setKibitzDeckIndex] = useState<number>(() => {
+    const saved = loadStats().kibitzLastPositionIndex;
+    return saved % KIBITZ_POSITIONS.length;
+  });
+  const [kibitzTabRevealed, setKibitzTabRevealed] = useState<boolean>(false);
+  const [kibitzTabAnalyzing, setKibitzTabAnalyzing] = useState<boolean>(false);
+  const [kibitzReplayStep, setKibitzReplayStep] = useState<number>(0);
+  const [kibitzAiLoading, setKibitzAiLoading] = useState<boolean>(false);
+  const [kibitzAiNote, setKibitzAiNote] = useState<{
+    source: 'gemini' | 'offline';
+    rateLimited?: boolean;
+  } | null>(null);
+  const [kibitzActiveRecord, setKibitzActiveRecord] =
+    useState<KibitzGuessRecord | null>(null);
   const [liveRoomCode, setLiveRoomCode] = useState<string | null>(null);
   const [liveRole, setLiveRole] = useState<LiveRoomRole>('host');
   const [liveHostColor, setLiveHostColor] = useState<Color>('w');
@@ -235,8 +261,16 @@ export function App() {
     );
   }, [activeLab, kibitzIndex]);
 
+  const activeDeckPosition: KibitzPosition = useMemo(
+    () => KIBITZ_POSITIONS[kibitzDeckIndex % KIBITZ_POSITIONS.length],
+    [kibitzDeckIndex],
+  );
+
+  const isKibitzTabActive = activeTab === 'kibitz' && liveRoomCode === null;
+
   const isKibitzAwaitingGuess = Boolean(
-    activeKibitzChallenge && !kibitzOutcome,
+    (isKibitzTabActive && !kibitzTabRevealed) ||
+      (activeKibitzChallenge && !kibitzOutcome),
   );
 
   // Build fast square lookup map for ChessBoard
@@ -301,7 +335,7 @@ export function App() {
     return getGameStatusBanner(chess);
   }, [chess, isLiveMatch, liveResignedBy]);
 
-  // Compute board arrows (Stage 2 hint arrow or Kibitz master-move reveal arrow)
+  // Compute board arrows (Stage 2 hint arrow, Kibitz Lab reveal, or Kibitz Mode reveal)
   const arrows = useMemo<BoardArrow[]>(() => {
     const list: BoardArrow[] = [];
     if (hint?.stage === 2) {
@@ -317,8 +351,38 @@ export function App() {
         });
       }
     }
+    if (isKibitzTabActive && kibitzTabRevealed && kibitzReplayStep === 0) {
+      const pos = activeDeckPosition;
+      const tmp = new Chess(pos.fen);
+      const gmMove = tmp.move(pos.actualMove);
+      if (gmMove) {
+        list.push({
+          from: gmMove.from,
+          to: gmMove.to,
+          color: 'emerald',
+        });
+      }
+      if (pos.engineBestMove !== pos.actualMove) {
+        const tmp2 = new Chess(pos.fen);
+        const sfMove = tmp2.move(pos.engineBestMove);
+        if (sfMove) {
+          list.push({
+            from: sfMove.from,
+            to: sfMove.to,
+            color: 'amber',
+          });
+        }
+      }
+    }
     return list;
-  }, [hint, kibitzOutcome]);
+  }, [
+    hint,
+    kibitzOutcome,
+    isKibitzTabActive,
+    kibitzTabRevealed,
+    kibitzReplayStep,
+    activeDeckPosition,
+  ]);
 
   // Analyze position in background with caching & race safety
   const runBackgroundAnalysis = useCallback(
@@ -954,6 +1018,69 @@ export function App() {
         return;
       }
 
+      // Branch A0: Kibitz Intuition Mode tab submission (blind guess -> reveal & score)
+      if (isKibitzTabActive && !kibitzTabRevealed) {
+        const pos = activeDeckPosition;
+        setKibitzTabAnalyzing(true);
+        try {
+          const analysisBefore =
+            analysisCacheRef.current.get(fenBefore) ??
+            (await runBackgroundAnalysis(fenBefore, nonce, {
+              depth: 12,
+              movetimeMs: 650,
+            }));
+          const analysisAfter = await runBackgroundAnalysis(fenAfter, nonce, {
+            depth: 12,
+            movetimeMs: 700,
+          });
+          if (nonce !== sessionNonceRef.current) return;
+
+          const sign = pos.sideToMove === 'w' ? 1 : -1;
+          const beforeCp = analysisBefore ? analysisBefore.scoreCp * sign : null;
+          const afterCp = analysisAfter ? analysisAfter.scoreCp * sign : null;
+          const evalDeltaCp =
+            beforeCp !== null && afterCp !== null
+              ? Math.round(afterCp - beforeCp)
+              : null;
+
+          const matchedHuman = move.san === pos.actualMove;
+          const topTwoMoves = pos.humanCandidates
+            .slice(0, 2)
+            .map((c) => c.move);
+          const matchedTopTwo = topTwoMoves.includes(move.san);
+          const matchedEngine = move.san === pos.engineBestMove;
+
+          const xpEarned =
+            (matchedHuman ? 100 : matchedTopTwo ? 60 : 20) +
+            (matchedEngine && !matchedHuman ? 40 : matchedEngine ? 20 : 0);
+
+          const record: KibitzGuessRecord = {
+            positionId: pos.id,
+            guessedSan: move.san,
+            guessedUci: playedUci,
+            evalBeforeCp: beforeCp,
+            evalAfterCp: afterCp,
+            evalDeltaCp,
+            matchedHuman,
+            matchedTopTwo,
+            matchedEngine,
+            xpEarned,
+            timestamp: Date.now(),
+          };
+
+          setKibitzActiveRecord(record);
+          setKibitzTabRevealed(true);
+          setStats((prev) =>
+            recordKibitzIntuitionGuess(prev, record, 'Master Intuition'),
+          );
+        } finally {
+          if (nonce === sessionNonceRef.current) {
+            setKibitzTabAnalyzing(false);
+          }
+        }
+        return;
+      }
+
       // Branch A: Kibitz / Human Intuition Mode evaluation
       if (activeKibitzChallenge && !kibitzOutcome) {
         const analysisBefore =
@@ -1103,6 +1230,9 @@ export function App() {
       isLiveMatch,
       liveFairPlay,
       liveAlertsEnabled,
+      isKibitzTabActive,
+      kibitzTabRevealed,
+      activeDeckPosition,
       activeKibitzChallenge,
       kibitzOutcome,
       playerColor,
@@ -1118,6 +1248,7 @@ export function App() {
       unlockMoveFeedback();
       if (isEngineThinking || chess.isGameOver()) return;
       if (isLiveMatch && (liveStatus !== 'connected' || isLiveMatchOver)) return;
+      if (isKibitzTabActive && (kibitzTabRevealed || kibitzTabAnalyzing)) return;
       if (activeKibitzChallenge && kibitzOutcome) return;
 
       const turn = chess.turn();
@@ -1170,6 +1301,9 @@ export function App() {
       activeKibitzChallenge,
       kibitzOutcome,
       playerColor,
+      isKibitzTabActive,
+      kibitzTabRevealed,
+      kibitzTabAnalyzing,
       boardMap,
       selectedSquare,
       legalTargets,
@@ -1361,9 +1495,138 @@ export function App() {
     [runBackgroundAnalysis, triggerEngineMove],
   );
 
+  // Load a Kibitz Intuition deck position onto the main board (blind or saved)
+  const loadKibitzDeckPosition = useCallback(
+    (index: number, forceFreshGuess = false) => {
+      const normalized =
+        ((index % KIBITZ_POSITIONS.length) + KIBITZ_POSITIONS.length) %
+        KIBITZ_POSITIONS.length;
+      const pos = KIBITZ_POSITIONS[normalized];
+      const nonce = ++sessionNonceRef.current;
+
+      stockfishEngine.stopActiveSearch();
+      setIsEngineThinking(false);
+      setActiveLab(null);
+      setKibitzOutcome(null);
+      setSelectedSquare(null);
+      setPendingPromotion(null);
+      setHint(null);
+      setKibitzDeckIndex(normalized);
+      setKibitzReplayStep(0);
+      setKibitzAiNote(null);
+      setKibitzTabAnalyzing(false);
+      setStats((prev) => saveKibitzCursor(prev, normalized));
+
+      const existing = forceFreshGuess
+        ? null
+        : stats.kibitzRecords[pos.id] ?? null;
+      setPlayerColor(pos.sideToMove);
+      setOrientation(pos.sideToMove);
+
+      if (existing) {
+        const board = new Chess(pos.fen);
+        const applied = board.move(existing.guessedSan);
+        setHistory(
+          applied
+            ? [
+                { fen: pos.fen, lastMove: null },
+                {
+                  fen: board.fen(),
+                  lastMove: { from: applied.from, to: applied.to },
+                  san: applied.san,
+                },
+              ]
+            : [{ fen: pos.fen, lastMove: null }],
+        );
+        setKibitzActiveRecord(existing);
+        setKibitzTabRevealed(true);
+        void runBackgroundAnalysis(
+          applied ? board.fen() : pos.fen,
+          nonce,
+          { depth: 12, movetimeMs: 650 },
+        );
+      } else {
+        setHistory([{ fen: pos.fen, lastMove: null }]);
+        setKibitzActiveRecord(null);
+        setKibitzTabRevealed(false);
+        // Quietly warm up engine eval while eval bar remains hidden
+        void runBackgroundAnalysis(pos.fen, nonce, {
+          depth: 12,
+          movetimeMs: 650,
+        });
+      }
+    },
+    [stats.kibitzRecords, runBackgroundAnalysis],
+  );
+
+  const handleOpenKibitzTab = useCallback(() => {
+    setActiveTab('kibitz');
+    if (liveRoomCode !== null) return;
+    loadKibitzDeckPosition(kibitzDeckIndex, false);
+  }, [liveRoomCode, kibitzDeckIndex, loadKibitzDeckPosition]);
+
+  const handleReplayKibitzStep = useCallback(() => {
+    const pos = activeDeckPosition;
+    const line = pos.replayLine ?? [];
+    if (line.length === 0) return;
+
+    const nextStep = Math.min(line.length, kibitzReplayStep + 1);
+    const board = new Chess(pos.fen);
+    const nextHistory: GameSnapshot[] = [{ fen: pos.fen, lastMove: null }];
+    for (let i = 0; i < nextStep; i++) {
+      const moved = board.move(line[i]);
+      if (!moved) break;
+      nextHistory.push({
+        fen: board.fen(),
+        lastMove: { from: moved.from, to: moved.to },
+        san: moved.san,
+      });
+    }
+    setSelectedSquare(null);
+    setPendingPromotion(null);
+    setHistory(nextHistory);
+    setKibitzReplayStep(nextStep);
+    void runBackgroundAnalysis(board.fen(), sessionNonceRef.current, {
+      depth: 12,
+      movetimeMs: 600,
+    });
+  }, [activeDeckPosition, kibitzReplayStep, runBackgroundAnalysis]);
+
+  const handleResetKibitzToCritical = useCallback(() => {
+    const pos = activeDeckPosition;
+    setSelectedSquare(null);
+    setPendingPromotion(null);
+    setKibitzReplayStep(0);
+    setHistory([{ fen: pos.fen, lastMove: null }]);
+    void runBackgroundAnalysis(pos.fen, sessionNonceRef.current, {
+      depth: 12,
+      movetimeMs: 600,
+    });
+  }, [activeDeckPosition, runBackgroundAnalysis]);
+
+  const handleAskKibitzCoach = useCallback(
+    async (position: KibitzPosition, guessedSan: string) => {
+      setKibitzAiLoading(true);
+      setKibitzAiNote(null);
+      try {
+        const res = await explainKibitzHumanVsEngine(position, guessedSan);
+        setKibitzAiNote({ source: res.source, rateLimited: res.rateLimited });
+        setKibitzActiveRecord((prev) =>
+          prev && prev.positionId === position.id
+            ? { ...prev, aiDeepDive: res.text }
+            : prev,
+        );
+        setStats((prev) => saveKibitzAiDeepDive(prev, position.id, res.text));
+      } finally {
+        setKibitzAiLoading(false);
+      }
+    },
+    [],
+  );
+
   // Launch Strategy Lab or Kibitz Challenge
   const launchLab = useCallback(
-    (lab: StrategyLab, challengeIdx = 0) => {
+    (lab: StrategyLab, _challengeIdx = 0) => {
       unlockMoveFeedback();
       const nonce = ++sessionNonceRef.current;
       p2pRoom.disconnect();
@@ -1384,37 +1647,9 @@ export function App() {
 
       setStats((prev) => recordLabLaunch(prev, lab.id));
 
-      if (lab.mode === 'kibitz' && lab.kibitzChallenges?.length) {
-        const normalizedIdx =
-          ((challengeIdx % lab.kibitzChallenges.length) +
-            lab.kibitzChallenges.length) %
-          lab.kibitzChallenges.length;
-        const ch = lab.kibitzChallenges[normalizedIdx];
-        setKibitzIndex(normalizedIdx);
-        setPlayerColor(ch.playerColor);
-        setOrientation(ch.playerColor);
-        setHistory([{ fen: ch.fen, lastMove: null }]);
-        setFeedEntries([
-          {
-            id: `lab-kibitz-${Date.now()}`,
-            moveNumber: 1,
-            ply: 0,
-            actor: 'coach',
-            quality: 'book',
-            title: `Kibitz: ${ch.title}`,
-            summary: ch.prompt,
-            detail:
-              'The evaluation bar is hidden until you play your candidate move. Calculate like a master!',
-            themes: [ch.keyTheme, 'Master Intuition'],
-            source: 'offline',
-            timestamp: Date.now(),
-          },
-        ]);
-        // Quietly pre-compute eval behind the scenes while bar remains masked
-        void runBackgroundAnalysis(ch.fen, nonce, {
-          depth: 12,
-          movetimeMs: 700,
-        });
+      if (lab.mode === 'kibitz') {
+        setActiveTab('kibitz');
+        loadKibitzDeckPosition(kibitzDeckIndex, false);
         return;
       }
 
@@ -1444,13 +1679,17 @@ export function App() {
         movetimeMs: 700,
       });
     },
-    [runBackgroundAnalysis],
+    [runBackgroundAnalysis, kibitzDeckIndex, loadKibitzDeckPosition],
   );
 
-  // Reset current game or active lab (or leave live match)
+  // Reset current game or active lab (or leave live match / reset kibitz)
   const handleReset = useCallback(() => {
     if (isLiveMatch) {
       handleLeaveLiveMatch();
+      return;
+    }
+    if (isKibitzTabActive) {
+      loadKibitzDeckPosition(kibitzDeckIndex, true);
       return;
     }
     if (activeLab) {
@@ -1461,6 +1700,9 @@ export function App() {
   }, [
     isLiveMatch,
     handleLeaveLiveMatch,
+    isKibitzTabActive,
+    kibitzDeckIndex,
+    loadKibitzDeckPosition,
     activeLab,
     kibitzIndex,
     launchLab,
@@ -1517,6 +1759,7 @@ export function App() {
 
   const canHint =
     !isFairPlayLocked &&
+    !isKibitzTabActive &&
     !isEngineThinking &&
     !chess.isGameOver() &&
     !isLiveMatchOver &&
@@ -1745,7 +1988,7 @@ export function App() {
             }
             isPlayer={playerColor === 'w'}
           />
-          <div className="w-full max-w-[440px] shrink-0">
+          <div className="w-full max-w-[440px] min-w-0">
             <ChessBoard
               boardMap={boardMap}
               orientation={orientation}
@@ -1812,59 +2055,78 @@ export function App() {
           className="w-full max-w-[440px] mx-auto mt-1 rounded-2xl bg-slate-900/55 border border-slate-800/90 overflow-hidden flex flex-col"
           aria-label="Coaching and learning panel"
         >
-          {/* Thumb-Friendly Tab Bar */}
+          {/* Thumb-Friendly 4-Tab Bar */}
           <div
-            className="grid grid-cols-3 p-1 bg-slate-900/95 border-b border-slate-800"
+            className="grid grid-cols-4 p-1 gap-0.5 bg-slate-900/95 border-b border-slate-800"
             role="tablist"
           >
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'feed'}
+              aria-label="Coach Feed"
               onClick={() => setActiveTab('feed')}
-              className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl text-xs font-bold transition ${
+              className={`flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1 py-1.5 px-1 rounded-xl text-[10px] sm:text-xs font-bold transition ${
                 activeTab === 'feed'
                   ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35'
                   : 'text-slate-400 hover:text-slate-200 border border-transparent'
               }`}
             >
               <MessageSquareText className="w-3.5 h-3.5 shrink-0" />
-              <span>Coach Feed</span>
+              <span className="truncate">Coach</span>
             </button>
 
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'labs'}
+              aria-label="Strategy Labs"
               onClick={() => setActiveTab('labs')}
-              className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl text-xs font-bold transition ${
+              className={`flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1 py-1.5 px-1 rounded-xl text-[10px] sm:text-xs font-bold transition ${
                 activeTab === 'labs'
                   ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35'
                   : 'text-slate-400 hover:text-slate-200 border border-transparent'
               }`}
             >
               <Compass className="w-3.5 h-3.5 shrink-0" />
-              <span>Strategy Labs</span>
+              <span className="truncate">Labs</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'kibitz'}
+              aria-label="Kibitz Intuition Mode"
+              onClick={handleOpenKibitzTab}
+              className={`flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1 py-1.5 px-1 rounded-xl text-[10px] sm:text-xs font-bold transition ${
+                activeTab === 'kibitz'
+                  ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-400/40'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              <Brain className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Kibitz</span>
             </button>
 
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'stats'}
+              aria-label="Stats & Streak"
               onClick={() => setActiveTab('stats')}
-              className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl text-xs font-bold transition ${
+              className={`flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1 py-1.5 px-1 rounded-xl text-[10px] sm:text-xs font-bold transition ${
                 activeTab === 'stats'
                   ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35'
                   : 'text-slate-400 hover:text-slate-200 border border-transparent'
               }`}
             >
               <BarChart3 className="w-3.5 h-3.5 shrink-0" />
-              <span>Stats &amp; Streak</span>
+              <span className="truncate">Stats</span>
             </button>
           </div>
 
           {/* Active Tab Content */}
-          <div className="p-3">
+          <div className="p-3 min-w-0 w-full">
             {activeTab === 'feed' && (
               <div className="space-y-3">
                 {isLiveMatch && liveRoomCode && (
@@ -1920,6 +2182,33 @@ export function App() {
                 onStartStandardGame={startStandardGame}
                 onLaunchLab={launchLab}
                 onOpenLiveMatch={() => setLiveModalOpen(true)}
+              />
+            )}
+
+            {activeTab === 'kibitz' && (
+              <KibitzModeTab
+                positions={KIBITZ_POSITIONS}
+                currentIndex={kibitzDeckIndex}
+                currentRecord={kibitzActiveRecord}
+                isRevealed={kibitzTabRevealed}
+                isAnalyzingGuess={kibitzTabAnalyzing}
+                kibitzXp={stats.kibitzXp}
+                matchRate={getKibitzMatchRate(stats)}
+                completedIds={new Set(Object.keys(stats.kibitzRecords))}
+                replayStep={kibitzReplayStep}
+                isReplaying={kibitzReplayStep > 0}
+                onSelectIndex={(idx) => loadKibitzDeckPosition(idx, false)}
+                onNextPosition={() =>
+                  loadKibitzDeckPosition(kibitzDeckIndex + 1, false)
+                }
+                onRetryPosition={() =>
+                  loadKibitzDeckPosition(kibitzDeckIndex, true)
+                }
+                onReplayStep={handleReplayKibitzStep}
+                onResetToCritical={handleResetKibitzToCritical}
+                onAskCoach={handleAskKibitzCoach}
+                aiLoading={kibitzAiLoading}
+                aiNote={kibitzAiNote}
               />
             )}
 

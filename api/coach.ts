@@ -5,7 +5,7 @@ declare const process: {
 };
 
 interface CoachRequestBody {
-  mode?: 'move' | 'blunder';
+  mode?: 'move' | 'blunder' | 'kibitz';
   fenAfter?: string;
   pgn?: string;
   moveSan?: string;
@@ -14,14 +14,18 @@ interface CoachRequestBody {
   topLinesAfter?: string;
   activeLabTitle?: string;
   activeLabSubtitle?: string;
-  // Structured blunder mode fields
+  // Structured blunder & kibitz mode fields
   fenBefore?: string;
   userColor?: 'w' | 'b';
   playedMove?: string;
+  actualMove?: string;
   evalAfter?: string;
   bestMove?: string;
   pvLine?: string[];
   evalSwing?: number;
+  event?: string;
+  players?: string;
+  strategicTheme?: string;
   context?: {
     opponentName?: string;
     timeControl?: string;
@@ -86,9 +90,40 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const isBlunderMode = body.mode === 'blunder';
+  const isKibitzMode = body.mode === 'kibitz';
   let prompt = '';
 
-  if (isBlunderMode) {
+  if (isKibitzMode) {
+    const fenBefore = String(body.fenBefore ?? '').slice(0, 140).trim();
+    const actualMove = String(body.actualMove ?? '').slice(0, 16).trim();
+    const bestMove = String(body.bestMove ?? '').slice(0, 16).trim();
+    const playedMove = String(body.playedMove ?? '').slice(0, 16).trim();
+
+    if (!fenBefore || !actualMove || !bestMove) {
+      metric('coach.ai_analysis', 1, { outcome: 'bad_request' });
+      return Response.json(
+        { ok: false, error: 'Missing fenBefore, actualMove, or bestMove' },
+        { status: 400 },
+      );
+    }
+
+    const sideLabel = body.userColor === 'b' ? 'Black' : 'White';
+    const event = String(body.event ?? '').slice(0, 80).trim();
+    const players = String(body.players ?? '').slice(0, 80).trim();
+    const theme = String(body.strategicTheme ?? '').slice(0, 60).trim();
+
+    prompt = [
+      'You are a sharp, encouraging human Grandmaster chess coach.',
+      event || players ? `Game: ${event}${players ? ` — ${players}` : ''}` : '',
+      `FEN: ${fenBefore} (${sideLabel} to move)`,
+      `Real GM move: ${actualMove} | Stockfish #1 move: ${bestMove}${playedMove ? ` | User guess: ${playedMove}` : ''}`,
+      theme ? `Strategic theme: ${theme}` : '',
+      'In exactly 3 concise sentences, explain why a human under clock pressure finds the real GM move more natural than Stockfish’s line (or why both converge here if the moves match), and briefly compare the user’s guess.',
+      'Respond ONLY with valid JSON: {"explanation":"3 concise sentences"}',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  } else if (isBlunderMode) {
     const fenBefore = String(body.fenBefore ?? '').slice(0, 140).trim();
     const playedMove = String(body.playedMove ?? '').slice(0, 16).trim();
     const bestMove = String(body.bestMove ?? '').slice(0, 16).trim();
@@ -239,6 +274,26 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     const cleanedText = stripJsonCodeFence(rawText);
+
+    if (isKibitzMode) {
+      const parsed = JSON.parse(cleanedText) as { explanation?: unknown };
+      const explanation =
+        typeof parsed.explanation === 'string'
+          ? parsed.explanation.trim()
+          : '';
+      if (!explanation) {
+        metric('coach.ai_analysis', 1, { outcome: 'parse_error' });
+        return Response.json(
+          { ok: false, configured: true },
+          { status: 502, headers: { 'Cache-Control': 'no-store' } },
+        );
+      }
+      metric('coach.ai_analysis', 1, { outcome: 'success' });
+      return Response.json(
+        { ok: true, configured: true, explanation },
+        { status: 200, headers: { 'Cache-Control': 'no-store' } },
+      );
+    }
 
     if (isBlunderMode) {
       const parsed = JSON.parse(cleanedText) as {
